@@ -1,0 +1,317 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# =============================================================================
+# Docker verify for the integration simulator and toolbox images.
+#
+# Each image has its own call to the docker-workflows build-test reusable:
+# hadolint over the Dockerfile, a docker build, an image SBOM and a Grype
+# scan of that SBOM. The outcome is voted back to the Gerrit change as
+# Verified. The calls build what the Jenkins jobs build:
+#
+#   build-test-netconf-pnp-simulator
+#     test/mocks/netconf-pnp-simulator/engine
+#     (integration-netconf-pnp-simulator-docker-verify-master)
+#   build-test-ran-nssmf-simulator
+#     test/mocks/ran-nssmf-simulator
+#     (integration-ran-nssmf-simulator-docker-verify-master)
+#   build-test-k8s-toolbox
+#     pipelines/docker-onap-k8s-toolbox
+#     (integration-k8s-toolbox-docker-verify-master)
+#
+# CHANGE SCOPE
+#
+# Jenkins triggers each job only for changes under its image directory.
+# Here every call sets path_prefix to that directory and select_changed, so
+# a change touching nothing below it builds no image and the call passes
+# with a notice. select_changed cannot combine with build_command, so each
+# image is declared through 'images'. The image matrix rewrites '/' in
+# names to '-', so integration/simulators/netconf-pnp-simulator builds as
+# integration-simulators-netconf-pnp-simulator; verify publishes nothing,
+# so the local name has no effect beyond the run.
+#
+# TESTS
+#
+# As in the Jenkins jobs, the two simulators run their tox suites against
+# the freshly built image. Both tox.ini files predate current Python and
+# Docker, so the suites run in a python:3.8 container:
+#   * ran-nssmf-simulator: basepython python3.8, which the runner lacks.
+#   * netconf-pnp-simulator: tox-docker 1.7.0 starts the image through the
+#     runner's Docker socket and needs tox 3; its docker 4.4.4 client needs
+#     requests<2.32 and urllib3<2, applied as pip constraints. The suite is
+#     report-only (test_permit_fail): tests/data/tls_initial/ca.pem expired
+#     on 2024-07-21, so the seven TLS tests fail whatever the change. Drop
+#     the input once the fixture is renewed.
+#
+# REPORT-ONLY CHECKS
+#
+# lint_permit_fail: hadolint 2.15.1, the version the reusable pins,
+#   reports findings against all three Dockerfiles (unpinned packages,
+#   cd instead of WORKDIR, non-numeric USER and others). Gating on them
+#   would vote Verified -1 on every change for findings that predate it.
+# grype_permit_fail: the vulnerability database moves daily, independently
+#   of the change under review, so a new advisory against a base image
+#   would fail unrelated changes. Findings stay in the run summary and in
+#   the uploaded scan results.
+#
+# EGRESS
+#
+# ran-nssmf-simulator builds from Docker Hub and installs from PyPI, both
+# on the pinned harden-runner allow-list, so it runs in block mode. Two
+# builds reach hosts outside the allow-list, so their build jobs run
+# harden-runner in audit mode (build_permit_egress_traffic):
+#   * netconf-pnp-simulator: Docker Hub serves the layers of its
+#     python:3.7.7-alpine3.11 base from
+#     docker-images-prod.s3.dualstack.us-east-1.amazonaws.com.
+#   * k8s-toolbox: kubectl comes from dl.k8s.io, which redirects to
+#     cdn.dl.k8s.io.
+# Every other job stays in block mode.
+#
+# DEPLOYMENT NOTES:
+#   * gerrit_to_platform discovers this caller by filename (contains both
+#     'gerrit' and 'verify') and dispatches it on patchset creation.
+#   * The file must exist on every branch that should run the check.
+#   * GERRIT_DISABLED runs the lane manually from the GitHub UI against
+#     the default branch, without touching Gerrit.
+#   * Uses the organisation variables GERRIT_SERVER, GERRIT_SSH_USER,
+#     GERRIT_KNOWN_HOSTS, GERRIT_URL and the secret GERRIT_SSH_PRIVKEY.
+# =============================================================================
+name: "Gerrit Docker Verify"
+
+# yamllint disable-line rule:truthy
+on:
+  workflow_dispatch:
+    inputs:
+      GERRIT_BRANCH:
+        description: "Branch that change is against"
+        required: false
+        type: string
+        default: ""
+      GERRIT_CHANGE_ID:
+        description: "The ID for the change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_CHANGE_NUMBER:
+        description: "The Gerrit number"
+        required: false
+        type: string
+        default: ""
+      GERRIT_CHANGE_URL:
+        description: "URL to the change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_EVENT_TYPE:
+        description: "Type of Gerrit event"
+        required: false
+        type: string
+        default: ""
+      GERRIT_PATCHSET_NUMBER:
+        description: "The patch number for the change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_PATCHSET_REVISION:
+        description: "The revision sha"
+        required: false
+        type: string
+        default: ""
+      GERRIT_PROJECT:
+        description: "Project in Gerrit"
+        required: false
+        type: string
+        default: ""
+      GERRIT_REFSPEC:
+        description: "Gerrit refspec of change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_DISABLED:
+        description: "Run without Gerrit components"
+        required: false
+        default: false
+        type: boolean
+
+# Concurrency groups are repository-wide; the workflow name keeps another
+# per-change lane from cancelling this one.
+concurrency:
+  # yamllint disable-line rule:line-length
+  group: ${{ github.workflow }}-${{ github.event.inputs.GERRIT_CHANGE_ID || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  # Clear any previous Verified vote so the change starts from a clean state.
+  clear-vote:
+    if: inputs.GERRIT_DISABLED != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        with:
+          egress-policy: audit
+      - name: "Clear votes"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-review-action@31093af31cec3755c34d8563ee54e2b7eb3a4eac  # v1.3.1
+        with:
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }}
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          gerrit-patchset-number: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
+          vote-type: clear
+      - name: "Allow replication"
+        run: sleep 10s
+
+  build-test-netconf-pnp-simulator:
+    needs: clear-vote
+    if: >-
+      always()
+      && (needs.clear-vote.result == 'success'
+          || needs.clear-vote.result == 'skipped')
+    permissions:
+      contents: read
+      pull-requests: read  # repository-metadata-action queries PR data
+    # yamllint disable-line rule:line-length
+    uses: lfreleng-actions/docker-workflows/.github/workflows/build-test.yaml@e3962bbf8239fc4800dd2d2bdc610b036708adca  # v0.14.0
+    with:
+      # With GERRIT_DISABLED the gerrit_* values are blanked, so the
+      # reusable checks out the default branch instead of the change.
+      # yamllint disable-line rule:line-length
+      gerrit_refspec: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_REFSPEC || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_project: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_PROJECT || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_branch: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_BRANCH || '' }}
+      # gerrit_url falls back to the GERRIT_URL organisation variable.
+      path_prefix: "test/mocks/netconf-pnp-simulator/engine"
+      # yamllint disable-line rule:line-length
+      images: '[{"name": "integration/simulators/netconf-pnp-simulator", "context": "."}]'
+      select_changed: true
+      namespace_mode: "manual"
+      namespace: "onap"
+      build_permit_egress_traffic: true
+      test_command: |
+        docker tag "$(jq -r '.[0]' <<< "${IMAGES}")" \
+          netconf-pnp-simulator:latest
+        docker run --rm --network host \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          -v "${PWD}:${PWD}" -w "${PWD}" python:3.8 sh -ec '
+            printf "requests<2.32\nurllib3<2\n" > /tmp/constraints.txt
+            printf "[install]\nconstraint = /tmp/constraints.txt\n" \
+              > /etc/pip.conf
+            pip install --quiet "tox<4" "tox-docker==1.7.0"
+            tox'
+      test_permit_fail: true
+      lint_permit_fail: true
+      grype_permit_fail: true
+
+  build-test-ran-nssmf-simulator:
+    needs: clear-vote
+    if: >-
+      always()
+      && (needs.clear-vote.result == 'success'
+          || needs.clear-vote.result == 'skipped')
+    permissions:
+      contents: read
+      pull-requests: read  # repository-metadata-action queries PR data
+    # yamllint disable-line rule:line-length
+    uses: lfreleng-actions/docker-workflows/.github/workflows/build-test.yaml@e3962bbf8239fc4800dd2d2bdc610b036708adca  # v0.14.0
+    with:
+      # With GERRIT_DISABLED the gerrit_* values are blanked, so the
+      # reusable checks out the default branch instead of the change.
+      # yamllint disable-line rule:line-length
+      gerrit_refspec: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_REFSPEC || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_project: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_PROJECT || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_branch: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_BRANCH || '' }}
+      # gerrit_url falls back to the GERRIT_URL organisation variable.
+      path_prefix: "test/mocks/ran-nssmf-simulator"
+      # yamllint disable-line rule:line-length
+      images: '[{"name": "ran-nssmf-simulator", "context": "."}]'
+      select_changed: true
+      namespace_mode: "manual"
+      namespace: "onap"
+      test_command: |
+        docker tag "$(jq -r '.[0]' <<< "${IMAGES}")" \
+          ran-nssmf-simulator:latest
+        docker run --rm -v "${PWD}:${PWD}" -w "${PWD}" python:3.8 sh -ec '
+          pip install --quiet "tox<4"
+          tox'
+      lint_permit_fail: true
+      grype_permit_fail: true
+
+  build-test-k8s-toolbox:
+    needs: clear-vote
+    if: >-
+      always()
+      && (needs.clear-vote.result == 'success'
+          || needs.clear-vote.result == 'skipped')
+    permissions:
+      contents: read
+      pull-requests: read  # repository-metadata-action queries PR data
+    # yamllint disable-line rule:line-length
+    uses: lfreleng-actions/docker-workflows/.github/workflows/build-test.yaml@e3962bbf8239fc4800dd2d2bdc610b036708adca  # v0.14.0
+    with:
+      # With GERRIT_DISABLED the gerrit_* values are blanked, so the
+      # reusable checks out the default branch instead of the change.
+      # yamllint disable-line rule:line-length
+      gerrit_refspec: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_REFSPEC || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_project: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_PROJECT || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_branch: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_BRANCH || '' }}
+      # gerrit_url falls back to the GERRIT_URL organisation variable.
+      path_prefix: "pipelines/docker-onap-k8s-toolbox"
+      # yamllint disable-line rule:line-length
+      images: '[{"name": "k8s-toolbox", "context": "."}]'
+      select_changed: true
+      namespace_mode: "manual"
+      namespace: "onap"
+      build_permit_egress_traffic: true
+      lint_permit_fail: true
+      grype_permit_fail: true
+
+  # Report the overall workflow conclusion back to Gerrit as a Verified vote.
+  vote:
+    if: ${{ always() && inputs.GERRIT_DISABLED != true }}
+    needs:
+      - clear-vote
+      - build-test-netconf-pnp-simulator
+      - build-test-ran-nssmf-simulator
+      - build-test-k8s-toolbox
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # workflow-conclusion queries the Actions API to list run jobs
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        with:
+          egress-policy: audit
+      - name: "Get conclusion"
+        # yamllint disable-line rule:line-length
+        uses: im-open/workflow-conclusion@8eac7f17381a6917bc04fec3e2c92e70ebc37526  # v3.0.0
+      - name: "Set vote"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-review-action@31093af31cec3755c34d8563ee54e2b7eb3a4eac  # v1.3.1
+        with:
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }}
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          gerrit-patchset-number: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
+          vote-type: ${{ env.WORKFLOW_CONCLUSION }}
