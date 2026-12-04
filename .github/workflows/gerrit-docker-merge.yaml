@@ -1,0 +1,294 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# =============================================================================
+# Docker merge for the ran-nssmf-simulator and k8s-toolbox images.
+#
+# On every merged change that touches test/mocks/ran-nssmf-simulator or
+# pipelines/docker-onap-k8s-toolbox, builds that image through the
+# docker-workflows merge reusable, gates it on hadolint, the image SBOM
+# and a Grype scan, then stages it on the snapshot registry. It replaces
+# the Jenkins jobs integration-ran-nssmf-simulator-docker-merge-master
+# and integration-k8s-toolbox-docker-merge-master, which keep running
+# beside it until this lane has proven itself.
+#
+# select_changed builds only the image a change touched, as the Jenkins
+# jobs' file-path triggers did; a change touching neither builds nothing
+# and passes.
+#
+# TAGS
+#
+# As in Jenkins (container-tag-method yaml-file), each image stages the
+# 'tag' of the container-tag.yaml beside its Dockerfile, e.g.
+# nexus3.onap.org:10003/onap/ran-nssmf-simulator:1.0.0. Neither directory
+# has a version.properties, so no other tag is staged.
+#
+# NETCONF-PNP-SIMULATOR
+#
+# Not migrated. Its image name, integration/simulators/netconf-pnp-
+# simulator, needs build_command (the 'images' input rewrites '/' to
+# '-'), and with build_command the reusable does not apply the image's
+# container-tag.yaml tag. The Jenkins job has failed since 2024 and the
+# image was never staged under that name. The verify lane still builds
+# and tests it.
+#
+# PUBLISHING
+#
+# The lane runs with dry_run set: it builds, gates and computes every
+# tag, and the Publish Snapshot step lists what it would push, but it
+# logs in nowhere. Publishing turns on by removing dry_run
+# once the registry credential exists. The publish jobs then log in to
+# Nexus as the account 'integration' with the password held under the
+# 1Password item of the same name; the reusable derives both names from
+# the repository.
+#
+# A merged change that adds a container release file also promotes the
+# images it names to nexus3.onap.org:10002, copying by digest. The
+# Jenkins release merge job does the same; promotion never overwrites a
+# release tag, skipping one that already holds the staged digest, so
+# the two do not conflict.
+#
+# NO SCHEDULE
+#
+# The Jenkins job also rebuilt master weekly; that is not carried over,
+# as decided for oom/readiness. Every merge rebuilds the image, GitHub
+# disables a schedule after 60 days without repository activity, and
+# the reusable checks the newest commit for a release file on every
+# run, so a timed run would re-attempt promotion whenever a release
+# commit sits at the branch tip. A 'remerge' comment on the newest
+# merged change rebuilds the branch on demand.
+#
+# REPORT-ONLY CHECKS
+#
+# lint_permit_fail and grype_permit_fail,
+# build_permit_egress_traffic are set for the
+# reasons given in gerrit-docker-verify.yaml. grype_cache_db is
+# restore-only because both lanes share one Grype database cache prefix
+# and only one job should save it; the verify lane keeps it fresh.
+#
+# DEPLOYMENT NOTES:
+#   * gerrit_to_platform discovers this caller by filename (contains both
+#     'gerrit' and 'merge') and dispatches it on change-merged and on a
+#     'remerge' comment.
+#   * Merge lanes comment on the change; they never vote.
+#   * GERRIT_DISABLED runs the lane manually from the GitHub UI against
+#     the default branch, without touching Gerrit.
+#   * Uses the organisation variables GERRIT_SERVER, GERRIT_SSH_USER,
+#     GERRIT_KNOWN_HOSTS, GERRIT_URL and the secrets GERRIT_SSH_PRIVKEY,
+#     OP_SERVICE_ACCOUNT_TOKEN and VAULT_MAPPING_JSON.
+# =============================================================================
+name: "Gerrit Docker Merge"
+
+# yamllint disable-line rule:truthy
+on:
+  workflow_dispatch:
+    inputs:
+      GERRIT_BRANCH:
+        description: "Branch that change is against"
+        required: false
+        type: string
+        default: ""
+      GERRIT_CHANGE_ID:
+        description: "The ID for the change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_CHANGE_NUMBER:
+        description: "The Gerrit number"
+        required: false
+        type: string
+        default: ""
+      GERRIT_CHANGE_URL:
+        description: "URL to the change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_EVENT_TYPE:
+        description: "Type of Gerrit event"
+        required: false
+        type: string
+        default: ""
+      GERRIT_PATCHSET_NUMBER:
+        description: "The patch number for the change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_PATCHSET_REVISION:
+        description: "The revision sha"
+        required: false
+        type: string
+        default: ""
+      GERRIT_PROJECT:
+        description: "Project in Gerrit"
+        required: false
+        type: string
+        default: ""
+      GERRIT_REFSPEC:
+        description: "Gerrit refspec of change"
+        required: false
+        type: string
+        default: ""
+      GERRIT_DISABLED:
+        description: "Run without Gerrit components"
+        required: false
+        default: false
+        type: boolean
+
+# Publishes serialise per target branch, so runs cannot finish out of
+# order and regress the rolling tags, and an in-flight publish always
+# completes. The workflow name scopes the repository-wide group to this
+# lane.
+concurrency:
+  # yamllint disable-line rule:line-length
+  group: ${{ github.workflow }}-${{ inputs.GERRIT_PROJECT }}-${{ inputs.GERRIT_BRANCH }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # Comment on the merged change so the start of the merge pipeline is
+  # visible in Gerrit (comment-only: the change has already merged).
+  notify:
+    if: inputs.GERRIT_DISABLED != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        with:
+          egress-policy: audit
+      - name: "Notify merge pipeline start"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-review-action@31093af31cec3755c34d8563ee54e2b7eb3a4eac  # v1.3.1
+        with:
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }}
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          gerrit-patchset-number: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
+          vote-type: clear
+          comment-only: "true"
+      - name: "Allow replication"
+        run: sleep 10s
+
+  merge-ran-nssmf-simulator:
+    needs: notify
+    if: >-
+      always()
+      && (needs.notify.result == 'success'
+          || needs.notify.result == 'skipped')
+    permissions:
+      contents: read
+    # yamllint disable-line rule:line-length
+    uses: lfreleng-actions/docker-workflows/.github/workflows/merge.yaml@e3962bbf8239fc4800dd2d2bdc610b036708adca  # v0.14.0
+    with:
+      # With GERRIT_DISABLED the gerrit_* values are blanked, so the
+      # reusable checks out the default branch.
+      # yamllint disable-line rule:line-length
+      gerrit_refspec: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_REFSPEC || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_project: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_PROJECT || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_branch: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_BRANCH || '' }}
+      # No gerrit_revision: on change-merged, GERRIT_PATCHSET_REVISION is
+      # the change's own commit, not the merge commit Gerrit records when
+      # the change is not based on the branch tip. Without it each job
+      # checks out the branch tip, which holds the change as merged.
+      path_prefix: "test/mocks/ran-nssmf-simulator"
+      # yamllint disable-line rule:line-length
+      images: '[{"name": "ran-nssmf-simulator", "context": "."}]'
+      select_changed: true
+      snapshot_registry: "nexus3.onap.org:10003"
+      release_registry: "nexus3.onap.org:10002"
+      namespace_mode: "manual"
+      namespace: "onap"
+      tag_method: "yaml-file"
+      lint_permit_fail: true
+      grype_permit_fail: true
+      grype_cache_db: "restore-only"
+      dry_run: true
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      VAULT_MAPPING_JSON: ${{ secrets.VAULT_MAPPING_JSON }}
+
+  merge-k8s-toolbox:
+    needs: notify
+    if: >-
+      always()
+      && (needs.notify.result == 'success'
+          || needs.notify.result == 'skipped')
+    permissions:
+      contents: read
+    # yamllint disable-line rule:line-length
+    uses: lfreleng-actions/docker-workflows/.github/workflows/merge.yaml@e3962bbf8239fc4800dd2d2bdc610b036708adca  # v0.14.0
+    with:
+      # With GERRIT_DISABLED the gerrit_* values are blanked, so the
+      # reusable checks out the default branch.
+      # yamllint disable-line rule:line-length
+      gerrit_refspec: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_REFSPEC || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_project: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_PROJECT || '' }}
+      # yamllint disable-line rule:line-length
+      gerrit_branch: ${{ !inputs.GERRIT_DISABLED && inputs.GERRIT_BRANCH || '' }}
+      # No gerrit_revision: on change-merged, GERRIT_PATCHSET_REVISION is
+      # the change's own commit, not the merge commit Gerrit records when
+      # the change is not based on the branch tip. Without it each job
+      # checks out the branch tip, which holds the change as merged.
+      path_prefix: "pipelines/docker-onap-k8s-toolbox"
+      # yamllint disable-line rule:line-length
+      images: '[{"name": "k8s-toolbox", "context": "."}]'
+      select_changed: true
+      build_permit_egress_traffic: true
+      snapshot_registry: "nexus3.onap.org:10003"
+      release_registry: "nexus3.onap.org:10002"
+      namespace_mode: "manual"
+      namespace: "onap"
+      tag_method: "yaml-file"
+      lint_permit_fail: true
+      grype_permit_fail: true
+      grype_cache_db: "restore-only"
+      dry_run: true
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      VAULT_MAPPING_JSON: ${{ secrets.VAULT_MAPPING_JSON }}
+
+  # Report the overall workflow conclusion back to Gerrit as a comment
+  # (comment-only: merge pipelines never vote).
+  report:
+    if: ${{ always() && inputs.GERRIT_DISABLED != true }}
+    needs:
+      - notify
+      - merge-ran-nssmf-simulator
+      - merge-k8s-toolbox
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # workflow-conclusion queries the Actions API to list run jobs
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        with:
+          egress-policy: audit
+      - name: "Get conclusion"
+        # yamllint disable-line rule:line-length
+        uses: im-open/workflow-conclusion@8eac7f17381a6917bc04fec3e2c92e70ebc37526  # v3.0.0
+      - name: "Report conclusion"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-review-action@31093af31cec3755c34d8563ee54e2b7eb3a4eac  # v1.3.1
+        with:
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }}
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          gerrit-patchset-number: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
+          vote-type: ${{ env.WORKFLOW_CONCLUSION }}
+          comment-only: "true"
